@@ -1,0 +1,348 @@
+name: Release
+
+on:
+  # Automatically publish a version-incremented SDK release after a PR merges to main.
+  pull_request:
+    types:
+      - closed
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional explicit SemVer release version (e.g. 0.2.0 or v0.2.0). Leave empty to auto-increment."
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: '1.97.1'
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  prepare-release:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+      build_number: ${{ steps.version.outputs.build_number }}
+      target_sha: ${{ steps.version.outputs.target_sha }}
+      abi_version: ${{ steps.version.outputs.abi_version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.merge_commit_sha || github.sha }}
+          fetch-depth: 0
+      - name: Resolve next SemVer release version and ABI contract
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          BUILD_NUMBER: ${{ github.run_number }}
+          TARGET_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.merge_commit_sha || github.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --tags --force
+          echo "target_sha=$TARGET_SHA" >> "$GITHUB_OUTPUT"
+          abi_version="$(grep -E '^#define SSH_NET_ABI_VERSION ' include/ssh_net_sdk.h | awk '{print $3}')"
+          test -n "$abi_version"
+          echo "abi_version=$abi_version" >> "$GITHUB_OUTPUT"
+          python3 scripts/next_release_version.py \
+            --cargo-toml=crates/network-ffi/Cargo.toml \
+            --build-number="$BUILD_NUMBER" \
+            --override="$INPUT_VERSION" \
+            --github-output="$GITHUB_OUTPUT"
+      - name: Generate Chinese release notes and contract bundle
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          RELEASE_BUILD_NUMBER: ${{ steps.version.outputs.build_number }}
+          TARGET_SHA: ${{ steps.version.outputs.target_sha }}
+          ABI_VERSION: ${{ steps.version.outputs.abi_version }}
+          PR_NUMBER: ${{ github.event_name == 'pull_request' && github.event.pull_request.number || '' }}
+          PR_TITLE: ${{ github.event_name == 'pull_request' && github.event.pull_request.title || '' }}
+          PR_BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/release-contract"
+          mkdir -p "$stage/contract/include" "$stage/contract/abi" "$stage/contract/docs"
+          cp include/ssh_net_sdk.h "$stage/contract/include/"
+          cp abi/exports.txt "$stage/contract/abi/"
+          cp docs/ABI.md "$stage/contract/docs/"
+          python3 - <<'PY' > "$stage/contract/manifest.json"
+          import json, os
+          print(json.dumps({
+              "tag": os.environ["RELEASE_TAG"],
+              "version": os.environ["RELEASE_VERSION"],
+              "build_number": int(os.environ["RELEASE_BUILD_NUMBER"]),
+              "git_sha": os.environ["TARGET_SHA"],
+              "abi_version": int(os.environ["ABI_VERSION"]),
+              "rust_toolchain": os.environ["RUST_TOOLCHAIN"],
+              "targets": [
+                  "x86_64-unknown-linux-gnu",
+                  "x86_64-pc-windows-msvc",
+                  "aarch64-apple-darwin",
+                  "x86_64-apple-darwin",
+                  "aarch64-apple-ios",
+                  "aarch64-apple-ios-sim",
+                  "x86_64-apple-ios",
+                  "aarch64-linux-android",
+                  "x86_64-linux-android",
+                  "armv7-linux-androideabi",
+              ],
+          }, indent=2))
+          PY
+          tar -czf "$stage/ssh_mobile_network_core-${RELEASE_TAG}-contract.tar.gz" -C "$stage/contract" .
+          python3 scripts/generate_release_notes.py \
+            --tag="$RELEASE_TAG" \
+            --version="$RELEASE_VERSION" \
+            --build-number="$RELEASE_BUILD_NUMBER" \
+            --target-sha="$TARGET_SHA" \
+            --abi-version="$ABI_VERSION" \
+            --rust-toolchain="$RUST_TOOLCHAIN" \
+            --pr-number="$PR_NUMBER" \
+            --pr-title="$PR_TITLE" \
+            --pr-base-sha="$PR_BASE_SHA" \
+            --output="$stage/release-notes.md"
+          rm -rf "$stage/contract"
+      - name: Upload contract and release notes
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-contract
+          path: ${{ runner.temp }}/release-contract/
+          if-no-files-found: error
+          retention-days: 7
+
+  build-linux:
+    needs: prepare-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ needs.prepare-release.outputs.target_sha }}
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: x86_64-unknown-linux-gnu
+      - uses: swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c
+        with:
+          workspaces: ". -> target"
+      - name: Build and package Linux x64 artifact
+        env:
+          RELEASE_TAG: ${{ needs.prepare-release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          triple=x86_64-unknown-linux-gnu
+          cargo build -p network-ffi --release --locked --target "$triple"
+          stage="$RUNNER_TEMP/release-linux"
+          mkdir -p "$stage/pkg/$triple" "$stage/pkg/include"
+          cp "target/$triple/release/libnetwork_ffi.so" "$stage/pkg/$triple/"
+          cp include/ssh_net_sdk.h "$stage/pkg/include/"
+          tar -czf "$stage/ssh_mobile_network_core-${RELEASE_TAG}-${triple}.tar.gz" -C "$stage/pkg" .
+          rm -rf "$stage/pkg"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-linux
+          path: ${{ runner.temp }}/release-linux/
+          if-no-files-found: error
+          retention-days: 7
+
+  build-windows:
+    needs: prepare-release
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ needs.prepare-release.outputs.target_sha }}
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: x86_64-pc-windows-msvc
+      - uses: swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c
+        with:
+          workspaces: ". -> target"
+      - name: Build and package Windows x64 artifact
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ needs.prepare-release.outputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $triple = 'x86_64-pc-windows-msvc'
+          cargo build -p network-ffi --release --locked --target $triple
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stage = Join-Path $env:RUNNER_TEMP 'release-windows'
+          $pkg = Join-Path $stage 'pkg'
+          New-Item -ItemType Directory -Force -Path (Join-Path $pkg $triple), (Join-Path $pkg 'include') | Out-Null
+          Copy-Item "target\$triple\release\network_ffi.dll" (Join-Path $pkg $triple) -Force
+          Copy-Item 'include\ssh_net_sdk.h' (Join-Path $pkg 'include') -Force
+          Compress-Archive -Path "$pkg\*" -DestinationPath "$stage\ssh_mobile_network_core-$env:RELEASE_TAG-$triple.zip" -Force
+          Remove-Item -Recurse -Force $pkg
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-windows
+          path: ${{ runner.temp }}/release-windows/
+          if-no-files-found: error
+          retention-days: 7
+
+  build-apple:
+    needs: prepare-release
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ needs.prepare-release.outputs.target_sha }}
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: aarch64-apple-darwin, x86_64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, x86_64-apple-ios
+      - uses: swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c
+        with:
+          workspaces: ". -> target"
+      - name: Build and package macOS and iOS artifacts
+        env:
+          RELEASE_TAG: ${{ needs.prepare-release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/release-apple"
+          mkdir -p "$stage"
+          for triple in aarch64-apple-darwin x86_64-apple-darwin aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios; do
+            cargo build -p network-ffi --release --locked --target "$triple"
+            pkg="$stage/pkg-$triple"
+            mkdir -p "$pkg/$triple" "$pkg/include"
+            cp "target/$triple/release/libnetwork_ffi.dylib" "$pkg/$triple/"
+            cp include/ssh_net_sdk.h "$pkg/include/"
+            tar -czf "$stage/ssh_mobile_network_core-${RELEASE_TAG}-${triple}.tar.gz" -C "$pkg" .
+            rm -rf "$pkg"
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-apple
+          path: ${{ runner.temp }}/release-apple/
+          if-no-files-found: error
+          retention-days: 7
+
+  build-android:
+    needs: prepare-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ needs.prepare-release.outputs.target_sha }}
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: aarch64-linux-android, x86_64-linux-android, armv7-linux-androideabi
+      - uses: swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c
+        with:
+          workspaces: ". -> target"
+      - name: Build and package Android artifacts
+        env:
+          RELEASE_TAG: ${{ needs.prepare-release.outputs.tag }}
+          ANDROID_API_LEVEL: '24'
+        run: |
+          set -euo pipefail
+          ndk_root="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
+          test -d "$ndk_root"
+          toolchain_bin="$ndk_root/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          stage="$RUNNER_TEMP/release-android"
+          mkdir -p "$stage"
+          build_target() {
+            local triple="$1"
+            local clang_prefix="$2"
+            local key
+            key="$(printf '%s' "$triple" | tr '[:lower:]-' '[:upper:]_')"
+            local cc="$toolchain_bin/${clang_prefix}${ANDROID_API_LEVEL}-clang"
+            local ar="$toolchain_bin/llvm-ar"
+            env \
+              "CARGO_TARGET_${key}_LINKER=$cc" \
+              "CC_${triple}=$cc" \
+              "AR_${triple}=$ar" \
+              cargo build -p network-ffi --release --locked --target "$triple"
+            local pkg="$stage/pkg-$triple"
+            mkdir -p "$pkg/$triple" "$pkg/include"
+            cp "target/$triple/release/libnetwork_ffi.so" "$pkg/$triple/"
+            cp include/ssh_net_sdk.h "$pkg/include/"
+            tar -czf "$stage/ssh_mobile_network_core-${RELEASE_TAG}-${triple}.tar.gz" -C "$pkg" .
+            rm -rf "$pkg"
+          }
+          build_target aarch64-linux-android aarch64-linux-android
+          build_target x86_64-linux-android x86_64-linux-android
+          build_target armv7-linux-androideabi armv7a-linux-androideabi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-android
+          path: ${{ runner.temp }}/release-android/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-release:
+    needs:
+      - prepare-release
+      - build-linux
+      - build-windows
+      - build-apple
+      - build-android
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ needs.prepare-release.outputs.target_sha }}
+          fetch-depth: 0
+      - name: Download release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+      - name: Verify checksums and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.prepare-release.outputs.tag }}
+          TARGET_SHA: ${{ needs.prepare-release.outputs.target_sha }}
+        run: |
+          set -euo pipefail
+          git fetch --tags --force
+          if git rev-parse -q --verify "refs/tags/${RELEASE_TAG}" >/dev/null; then
+            echo "Release tag ${RELEASE_TAG} already exists; refusing to overwrite." >&2
+            exit 1
+          fi
+          cd release-assets
+          test -s release-notes.md
+          mv release-notes.md "$RUNNER_TEMP/final-release-notes.md"
+          test -s "ssh_mobile_network_core-${RELEASE_TAG}-contract.tar.gz"
+          for archive in \
+            "ssh_mobile_network_core-${RELEASE_TAG}-x86_64-unknown-linux-gnu.tar.gz" \
+            "ssh_mobile_network_core-${RELEASE_TAG}-x86_64-pc-windows-msvc.zip" \
+            "ssh_mobile_network_core-${RELEASE_TAG}-aarch64-apple-darwin.tar.gz" \
+            "ssh_mobile_network_core-${RELEASE_TAG}-x86_64-apple-darwin.tar.gz" \
+            "ssh_mobile_network_core-${RELEASE_TAG}-aarch64-apple-ios.tar.gz" \
+            "ssh_mobile_network_core-${RELEASE_TAG}-aarch64-apple-ios-sim.tar.gz" \
+            "ssh_mobile_network_core-${RELEASE_TAG}-x86_64-apple-ios.tar.gz" \
+            "ssh_mobile_network_core-${RELEASE_TAG}-aarch64-linux-android.tar.gz" \
+            "ssh_mobile_network_core-${RELEASE_TAG}-x86_64-linux-android.tar.gz" \
+            "ssh_mobile_network_core-${RELEASE_TAG}-armv7-linux-androideabi.tar.gz"; do
+            test -s "$archive"
+          done
+          LC_ALL=C ls -1 ssh_mobile_network_core-"${RELEASE_TAG}"-* | sort | xargs sha256sum > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release create "$RELEASE_TAG" \
+            ssh_mobile_network_core-"${RELEASE_TAG}"-* \
+            SHA256SUMS.txt \
+            --target "$TARGET_SHA" \
+            --title "ssh_mobile_network_core ${RELEASE_TAG}" \
+            --latest \
+            --notes-file "$RUNNER_TEMP/final-release-notes.md"

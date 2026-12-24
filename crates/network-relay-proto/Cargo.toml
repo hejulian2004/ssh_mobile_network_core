@@ -2,7 +2,7 @@
 name = "network-relay-proto"
 version = "0.1.0"
 edition = "2021"
-description = "Relay control/data plane v2 wire codec (prost codegen over protocol/proto/relay/v2/relay_v2.proto)"
+description = "Relay control/data plane v2 wire codec (prost codegen over protocol_vendor/relay_v2/relay_v2.proto)"
 license.workspace = true
 
 [dependencies]

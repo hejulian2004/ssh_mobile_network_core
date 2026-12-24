@@ -76,19 +76,14 @@ fn snapshot_b() -> DiscoverySnapshot {
 }
 
 fn fixtures_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../../protocol/relay_v2_testdata")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../protocol_vendor/relay_v2/relay_v2_testdata")
 }
 
 fn assert_matches_golden(file: &str, encoded: &[u8]) {
     let path = fixtures_root().join(file);
-    let Some(golden) = std::fs::read(&path).ok() else {
-        eprintln!(
-            "skipping golden fixture {} (missing {})",
-            file,
-            path.display()
-        );
-        return;
-    };
+    let golden = std::fs::read(&path)
+        .unwrap_or_else(|e| panic!("missing vendored golden fixture {}: {e}", path.display()));
     assert_eq!(
         golden, encoded,
         "wire bytes drift from the frozen golden fixture {file}"

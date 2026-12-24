@@ -681,3 +681,7 @@ mod tests;
 #[cfg(test)]
 #[path = "tests/realtime_media.rs"]
 mod realtime_media_tests;
+
+#[cfg(test)]
+#[path = "tests/abi_contract.rs"]
+mod abi_contract_tests;

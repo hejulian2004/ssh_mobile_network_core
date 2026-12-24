@@ -1,9 +1,9 @@
 use super::*;
 
-/// Guards the fragile cross-crate relative path to the frozen contract.
+/// Guards the repository-local relative path to the vendored frozen contract.
 #[test]
 fn proto_file_exists_at_documented_relative_path() {
-    let proto = "../../../../protocol/proto/relay/v2/relay_v2.proto";
+    let proto = "../../protocol_vendor/relay_v2/relay_v2.proto";
     assert!(
         std::path::Path::new(proto).exists(),
         "relay v2 proto missing at {proto} (run tests from the crate root)"
