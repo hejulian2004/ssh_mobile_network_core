@@ -126,4 +126,6 @@ jobs:
           fi
           cargo llvm-cov --version
       - name: Run 90% public crate line coverage gate
-        run: bash scripts/check_rust_coverage.sh
+        run: |
+          export PATH="$HOME/.cargo-llvm-cov-bin/bin:$PATH"
+          bash scripts/check_rust_coverage.sh
