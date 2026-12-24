@@ -124,6 +124,6 @@ jobs:
             ! command -v cargo-llvm-cov >/dev/null; then
             cargo install cargo-llvm-cov --locked --version 0.6.14
           fi
-          cargo-llvm-cov --version
+          cargo llvm-cov --version
       - name: Run 90% public crate line coverage gate
         run: bash scripts/check_rust_coverage.sh
