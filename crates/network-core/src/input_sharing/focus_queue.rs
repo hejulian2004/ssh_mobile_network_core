@@ -31,6 +31,7 @@ pub(super) struct FocusQueues {
     release: bool,
     restore: Option<Point>,
     local_pointer: Option<Point>,
+    entry_move_pending: bool,
     entering: VecDeque<Event>,
 }
 
@@ -47,6 +48,7 @@ impl FocusQueues {
     pub(super) fn clear_actions(&mut self) {
         self.actions.clear();
         self.local_pointer = None;
+        self.entry_move_pending = false;
     }
 
     pub(super) fn clear_all(&mut self) {
@@ -55,9 +57,22 @@ impl FocusQueues {
         self.entering.clear();
     }
 
+    /// Queues the initial entry-edge warp so `observe_local_pointer` from a
+    /// stale parked cursor cannot discard it before the platform drains it.
+    pub(super) fn push_entry_move(&mut self, now: Instant, cursor: Point) -> bool {
+        let ok = self.push_action(now, [MOVE, cursor.0, cursor.1, 0, 0]);
+        if ok {
+            self.entry_move_pending = true;
+        }
+        ok
+    }
+
     /// The platform already moved the cursor. Only rebase on an injected click,
     /// never synthesize a second move in response to physical motion alone.
     pub(super) fn observe_local_pointer(&mut self, point: Point) {
+        if self.entry_move_pending {
+            return;
+        }
         if self.actions.back().is_some_and(|(_, e)| e[0] == MOVE) {
             self.actions.pop_back();
         }
@@ -124,12 +139,14 @@ impl FocusQueues {
         } else if kind == MOVE {
             self.local_pointer = None;
         }
-        if let Some((_, last)) = motion_tail(&mut self.actions, kind, |(_, e)| e[0]) {
+        if let Some((queued, last)) = motion_tail(&mut self.actions, kind, |(_, e)| e[0]) {
             if kind == MOVE {
+                *queued = now;
                 *last = event;
                 return true;
             }
             if merge_delta(last, event, 1) {
+                *queued = now;
                 return true;
             }
         }
@@ -143,10 +160,12 @@ impl FocusQueues {
     /// Queues an outbound frame, coalescing consecutive relative pointer moves.
     /// Returns `false` on overflow or invalid frame encoding.
     pub(super) fn push_frame(&mut self, now: Instant, words: Event) -> bool {
-        if let Some((_, last)) = motion_tail(&mut self.outbox, words[0], |(_, f)| f.words()[0]) {
+        if let Some((queued, last)) = motion_tail(&mut self.outbox, words[0], |(_, f)| f.words()[0])
+        {
             let mut combined = last.words();
             if combined[1] == words[1] && merge_delta(&mut combined, words, 2) {
                 if let Ok(frame) = Frame::try_from(combined) {
+                    *queued = now;
                     *last = frame;
                     return true;
                 }
@@ -162,18 +181,24 @@ impl FocusQueues {
         true
     }
 
-    /// Pops the next outbound frame, returning `Err(())` if it exceeded `QUEUE_AGE`.
+    /// Pops the next outbound frame, dropping stale motion/scroll samples so a
+    /// transient jitter spike does not tear down the session, while still
+    /// failing closed if control/key/button frames exceed `QUEUE_AGE`.
     pub(super) fn pop_frame(&mut self, now: Instant) -> Result<Option<Frame>, ()> {
-        let Some((queued, frame)) = self.outbox.pop_front() else {
-            return Ok(None);
-        };
-        if now.saturating_duration_since(queued) > QUEUE_AGE {
-            return Err(());
+        while let Some((queued, frame)) = self.outbox.pop_front() {
+            if now.saturating_duration_since(queued) > QUEUE_AGE {
+                if matches!(frame.words()[0], MOVE | SCROLL) {
+                    continue;
+                }
+                return Err(());
+            }
+            return Ok(Some(frame));
         }
-        Ok(Some(frame))
+        Ok(None)
     }
 
     /// Pops the next platform action, prioritizing release and cursor restore.
+    /// Drops expired relative motion/scroll samples rather than failing the link.
     pub(super) fn pop_action(&mut self, now: Instant) -> Result<Option<Event>, ()> {
         if std::mem::take(&mut self.release) {
             return Ok(Some([LEAVE, 0, 0, 0, 0]));
@@ -181,13 +206,19 @@ impl FocusQueues {
         if let Some((x, y)) = self.restore.take() {
             return Ok(Some([MOVE, x, y, 0, 0]));
         }
-        let Some((queued, event)) = self.actions.pop_front() else {
-            return Ok(None);
-        };
-        if now.saturating_duration_since(queued) > QUEUE_AGE {
-            return Err(());
+        while let Some((queued, event)) = self.actions.pop_front() {
+            if event[0] == MOVE {
+                self.entry_move_pending = false;
+            }
+            if now.saturating_duration_since(queued) > QUEUE_AGE {
+                if matches!(event[0], MOVE | SCROLL) {
+                    continue;
+                }
+                return Err(());
+            }
+            return Ok(Some(event));
         }
-        Ok(Some(event))
+        Ok(None)
     }
 }
 
@@ -278,5 +309,12 @@ mod tests {
         queues.clear_outbox();
         queues.clear_all();
         assert_eq!(queues.pop_frame(now), Ok(None));
+
+        // Expired MOVE frames are dropped cleanly instead of failing the link.
+        assert!(queues.push_frame(now, [MOVE, 1, 5, 5, 0]));
+        assert_eq!(
+            queues.pop_frame(now + QUEUE_AGE + Duration::from_millis(1)),
+            Ok(None)
+        );
     }
 }

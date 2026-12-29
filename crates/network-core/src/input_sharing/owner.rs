@@ -352,9 +352,31 @@ impl InputOwner {
     }
 
     pub(crate) fn claim(self: &Arc<Self>) -> Option<Arc<Attempt>> {
+        self.claim_with_policy(false)
+    }
+
+    /// Claims an inbound LAN link attempt. When `prefer_inbound` is true and
+    /// an outbound LAN attempt is still in-flight (not yet activated), yields
+    /// to the inbound stream so simultaneous reconnects do not reject each other.
+    pub(crate) fn claim_inbound(self: &Arc<Self>, prefer_inbound: bool) -> Option<Arc<Attempt>> {
+        self.claim_with_policy(prefer_inbound)
+    }
+
+    fn claim_with_policy(self: &Arc<Self>, allow_preempt_connecting: bool) -> Option<Arc<Attempt>> {
         let mut state = self.state.lock().ok()?;
-        if state.closed || state.link.is_some() || !state.desktop_is_live(Instant::now()) {
+        if state.closed || !state.desktop_is_live(Instant::now()) {
             return None;
+        }
+        if state.link.is_some() {
+            let can_preempt = allow_preempt_connecting
+                && state.radio.is_none()
+                && state
+                    .focus
+                    .as_ref()
+                    .is_some_and(|focus| focus.mode() == FocusMode::Idle);
+            if !can_preempt {
+                return None;
+            }
         }
         state.next = state.next.checked_add(1)?;
         let serial = state.next;
