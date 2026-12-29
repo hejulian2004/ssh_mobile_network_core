@@ -21,7 +21,7 @@ use super::{frame::*, owner::Attempt, DesktopOs, InputOwner, SERVICE};
 const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(250);
 const LINK_LOSS_TIMEOUT: Duration = Duration::from_secs(3);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
-const WRITE_TIMEOUT: Duration = Duration::from_millis(500);
+const WRITE_TIMEOUT: Duration = Duration::from_millis(1500);
 const STOP_TIMEOUT: Duration = Duration::from_millis(1);
 const MAX_ENVELOPE: usize = 128;
 
@@ -214,7 +214,20 @@ pub(crate) async fn accept(
     let (attempt, promotion) = if let Some((attempt, promotion)) = owner.promotion(None) {
         (attempt, Some(promotion))
     } else {
-        (owner.claim().ok_or(StreamError::Closed)?, None)
+        // Deterministically break simultaneous-connect glare by device ID order.
+        let prefer_inbound = state
+            .lifecycle
+            .identity
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|identity| identity.device_id.as_str() < peer);
+        (
+            owner
+                .claim_inbound(prefer_inbound)
+                .ok_or(StreamError::Closed)?,
+            None,
+        )
     };
     let manager = state.stream_manager(peer).await;
     let opener = StreamOpener::Remote;

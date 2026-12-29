@@ -373,7 +373,9 @@ impl InputFocus {
         self.remote_left_released = false;
         self.retry_after = None;
         self.reverse_distance = 0;
-        self.queue_action(now, [MOVE, cursor.0, cursor.1, 0, 0]);
+        if !self.queues.push_entry_move(now, cursor) {
+            self.fail();
+        }
         self.send(now, [ENTERED, generation, 0, 0, 0]);
     }
 
